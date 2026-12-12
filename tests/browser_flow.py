@@ -1,5 +1,5 @@
 """Optional acceptance check. Uses installed Chromium (or Playwright's Chromium)."""
-import base64
+import zipfile
 import os
 import shutil
 import subprocess
@@ -46,35 +46,55 @@ def test_flow(tmp):
             other = ctx.new_page()
             def button(label, tab=page):
                 return tab.get_by_role("button",name=label,exact=True)
+            page.set_default_timeout(6000)
+            other.set_default_timeout(6000)
             page.goto(url)
             button("Thực đơn").click()
             button("Thêm món").click()
             page.get_by_label("Tên món").fill("Ốc hương xào bơ tỏi")
-            page.get_by_label("Giá (VND)").fill("85000")
+            page.get_by_label("Giá nội bộ").fill("85000")
             button("Lưu món").click()
-            button("Thư viện ảnh").click()
-            button("Lưu logo").click()
-            page.get_by_label("Tệp ảnh").set_input_files(logo)
-            page.get_by_role("dialog").get_by_role("button",name="Lưu logo").click()
-            for source,allowed in [("Ảnh tự chụp",True),("Chờ quyền",False)]:
-                button("Nhập ảnh món").click()
-                page.get_by_label("Tệp ảnh").set_input_files(photo)
-                page.get_by_label("Nguồn ảnh").fill(source)
+            button("Cài đặt").click()
+            page.get_by_label("Logo góc trên").set_input_files(logo)
+            page.get_by_label("Địa chỉ").fill("Địa chỉ thử nghiệm")
+            button("Lưu cài đặt").click()
+            expect(page.locator("#notice")).to_have_text("Đã lưu cài đặt.")
+            button("Kho tư liệu").click()
+
+            def upload(paths, source, allowed):
+                button("Nhập tư liệu").click()
+                page.locator("input[name=files]").set_input_files(paths)
+                page.get_by_label("Nguồn tư liệu").fill(source)
                 if allowed:
                     page.get_by_role("checkbox").check()
-                button("Lưu ảnh").click()
+                button("Lưu tư liệu").click()
+                expect(page.get_by_role("dialog")).not_to_be_visible()
+
+            upload([photo,logo],"Ảnh tự chụp",True)
+            upload(photo,"Chờ quyền",False)
             button("Bài viết").click()
             button("Soạn bài").click()
-            expect(page.locator("select[name=asset] option")).to_have_count(1)
-            expect(page.locator("select[name=asset]")).to_contain_text("Ảnh tự chụp")
+            page.locator("select[name=item]").select_option("1")
+            expect(page.locator("#picker button")).to_have_count(2)
+            page.locator("[data-pick='1']").click()
             button("Tạo nháp").click()
+            expect(page.locator("#body")).not_to_contain_text("85.000")
+            expect(page.locator("#body")).to_contain_text("Địa chỉ thử nghiệm")
+            page.get_by_label("Lời dẫn").fill("Giá 85k")
+            expect(page.locator("#reason")).to_contain_text("giá nhập tay")
+            page.get_by_label("Lời dẫn").fill("Mời cả nhà!")
+            page.get_by_label("Giá trong bài").check()
+            page.get_by_label("Giá trên ảnh").check()
+            expect(page.locator("#body")).to_contain_text("85.000đ/phần")
             other.goto(url)
             button("Thực đơn",other).click()
+
             def price(value):
                 button("Sửa món",other).click()
-                other.get_by_label("Giá (VND)").fill(str(value))
+                other.get_by_label("Giá nội bộ").fill(str(value))
                 button("Lưu món",other).click()
                 expect(other.get_by_role("dialog")).not_to_be_visible()
+
             for export in ["Sao chép nội dung","Tải ảnh"]:
                 if export=="Tải ảnh":
                     price(85000)
@@ -99,12 +119,12 @@ def test_flow(tmp):
                 button("Tải ảnh").click()
             jpeg=Path(download.value.path()).read_bytes()
             preview=page.locator("#preview").get_attribute("src")
-            assert jpeg==base64.b64decode(preview.split(",")[1])
+            assert jpeg==ctx.request.get(url+preview).body()
             expect(page.locator("#state")).to_have_text("Đã duyệt")
             page.get_by_label("Lời dẫn").fill("Mời bạn ghé quán.")
             button("Duyệt bài").click()
             expect(page.locator("#state")).to_have_text("Đã duyệt")
-            page.get_by_text("Chỉnh vùng cắt và chữ trên ảnh").click()
+            page.get_by_text("Chỉnh vùng cắt").click()
             page.get_by_label("Vị trí ngang").press("ArrowRight")
             button("Duyệt bài").click()
             expect(page.locator("#state")).to_have_text("Đã duyệt")
@@ -122,6 +142,60 @@ def test_flow(tmp):
             expect(page.locator("#body")).to_contain_text("90.000đ/phần")
             assert page.locator("#preview").get_attribute("src")==archived
             assert original==photo.read_bytes()
+            button("Nhân bản thành nháp").click()
+            expect(page.locator("#body")).to_contain_text("95.000đ/phần")
+            expect(page.locator("#state")).to_have_text("Nháp")
+            button("Đổi món và tư liệu").click()
+            page.locator("[data-pick='2']").click()
+            button("Dùng lựa chọn này").click()
+            expect(page.locator("#strip button")).to_have_count(2)
+            page.locator("#ratio").select_option("4:5")
+            button("Duyệt bài").click()
+            with page.expect_download() as album:
+                button("Tải album ZIP").click()
+            with zipfile.ZipFile(album.value.path()) as archive:
+                assert len(archive.namelist())==2
+                for name in archive.namelist():
+                    with Image.open(archive.open(name)) as img:
+                        assert img.size==(1080,1350)
+
+            button("Thực đơn").click()
+            button("Sửa món").click()
+            other.goto(url)
+            button("Thực đơn",other).click()
+            price(98000)
+            page.get_by_label("Tên món").fill("Tên cũ")
+            button("Lưu món").click()
+            expect(page.locator("#formError")).to_contain_text("cửa sổ khác")
+            button("Hủy").click()
+            button("Thực đơn").click()
+            expect(page.locator("#main")).to_contain_text("98.000")
+            sys.path.insert(0,str(REPO))
+            from media import ffmpeg_path
+            if ffmpeg_path():
+                movie=tmp/"sample.mp4"
+                subprocess.run([ffmpeg_path(),"-loglevel","error","-f","lavfi","-i",
+                                "color=c=red:s=320x240:r=10","-t","1.2",movie],check=True)
+                button("Kho tư liệu").click()
+                upload(movie,"Video bếp",True)
+                button("Bài viết").click()
+                button("Soạn bài").click()
+                page.locator("select[name=topic]").select_option("4")
+                page.get_by_role("button",name="Video · Video bếp").click()
+                button("Tạo nháp").click()
+                expect(page.locator("#ratio")).to_have_value("9:16")
+                page.get_by_label("Chữ trên toàn đoạn").fill("Mời vào bếp")
+                button("Tạo bản xem trước").click()
+                expect(button("Duyệt bài")).to_be_visible(timeout=30000)
+                expect(page.locator("#preview")).not_to_have_js_property("videoWidth",0,timeout=15000)
+                assert page.locator("#preview").evaluate("v=>v.videoHeight/v.videoWidth") > 1.7
+                button("Duyệt bài").click(timeout=30000)
+                with page.expect_download() as clip:
+                    button("Tải video").click()
+                assert clip.value.suggested_filename.endswith(".mp4")
+                video_bytes=Path(clip.value.path()).read_bytes()
+                assert b"ftyp" in video_bytes[:20]
+                assert video_bytes==next((root/"renders").glob("*.mp4")).read_bytes()
             assert not outside,outside
             browser.close()
     finally:

@@ -1,75 +1,16 @@
-"""Local storage, rendering and the approval boundary for OC11."""
+"""Local data and approval rules for OC11."""
 import base64
-import io
 import json
 import sqlite3
-import unicodedata
 import uuid
+from contextlib import closing
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from content import (CATEGORIES, DEFAULTS, caption, clean, footer, integer, issue,
+                     read_layout, uses_price)
+from media import Problem, browser_copy, graphics, money, render_photo, render_video, store_photo
 
-FONT = Path(__file__).parent / "fonts/DejaVuSans-Bold.ttf"
 DRAFT, APPROVED, POSTED = "Nháp", "Đã duyệt", "Đã đăng"
-DEFAULT = dict(lead="Hôm nay mời bạn ghé Ốc 11.", invite="Hẹn gặp bạn tại quán!",
-               x=50, y=50, zoom=100, overlay=True)
-
-
-class Problem(ValueError):
-    pass
-
-
-def clean(value, limit):
-    if not isinstance(value, str):
-        raise Problem("Vui lòng nhập văn bản.")
-    value = unicodedata.normalize("NFC", value.strip())
-    if not value or len(value) > limit:
-        raise Problem(f"Vui lòng nhập từ 1 đến {limit} ký tự.")
-    return value
-
-
-def integer(value, low, high):
-    if type(value) is not int or not low <= value <= high:
-        raise Problem(f"Cần nhập số nguyên từ {low} đến {high}.")
-    return value
-
-
-def money(facts):
-    price = format(facts["price"], ",").replace(",", ".")
-    return f"{price}đ/{facts['unit']}"
-
-
-def caption(facts, layout):
-    return "\n\n".join(filter(None, [layout["lead"], facts["name"] + " · " + money(facts), layout["invite"]]))
-
-
-def render(root, facts, layout):
-    with Image.open(root / facts["photo"]) as im:
-        photo = ImageOps.exif_transpose(im).convert("RGB")
-    w, h = photo.size
-    side = max(1, min(w, h) * 100 // layout["zoom"])
-    x = (w - side) * layout["x"] // 100
-    y = (h - side) * layout["y"] // 100
-    out = photo.crop((x, y, x + side, y + side)).resize((1080, 1080), Image.Resampling.LANCZOS)
-    if facts["logo"]:
-        with Image.open(root / facts["logo"]) as im:
-            logo = ImageOps.exif_transpose(im).convert("RGBA")
-        logo.thumbnail((210, 150), Image.Resampling.LANCZOS)
-        out.paste(logo, (1044 - logo.width, 36), logo)
-    if layout["overlay"]:
-        draw = ImageDraw.Draw(out)
-        draw.rectangle((0, 865, 1080, 1080), fill="#173732")
-        for line, size, top in [(facts["name"], 62, 892), (money(facts), 46, 990)]:
-            font = ImageFont.truetype(str(FONT), size)
-            length = draw.textlength(line, font=font)
-            if length > 992:
-                font = ImageFont.truetype(str(FONT), max(1, int(size * 992 / length)))
-            draw.text((44, top), line, fill="white", font=font, anchor="lt")
-    buf = io.BytesIO()
-    out.save(buf, format="JPEG", quality=94, subsampling=0)
-    return buf.getvalue()
-
-
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS menu_items(id INTEGER PRIMARY KEY,name TEXT,price INTEGER,unit TEXT,active INTEGER);
 CREATE TABLE IF NOT EXISTS assets(id INTEGER PRIMARY KEY,item INTEGER REFERENCES menu_items(id),file TEXT,source TEXT,rights INTEGER);
@@ -80,14 +21,184 @@ CREATE TABLE IF NOT EXISTS posts(id INTEGER PRIMARY KEY,item INTEGER REFERENCES 
 """
 
 
+def encode(data):
+    return json.dumps(data, ensure_ascii=False)
+
+
+def config(db):
+    values = dict(db.execute("SELECT key,value FROM settings"))
+    if "templates" in values:
+        values["templates"] = json.loads(values["templates"])
+    return DEFAULTS | values
+
+
+def migrate(db):
+    # Keep legacy JPEGs and text verbatim, even for posts with retired sources.
+    additions = {
+        "menu_items": {"rev": "INTEGER DEFAULT 1"},
+        "assets": {"kind": "TEXT DEFAULT 'photo'", "category": "TEXT DEFAULT 'Món ăn'",
+                   "duration": "REAL DEFAULT 0", "has_audio": "INTEGER DEFAULT 0"},
+        "posts": {"asset_ids": "TEXT", "outputs": "TEXT DEFAULT '[]'"},
+    }
+    for table, columns in additions.items():
+        existing = {r["name"] for r in db.execute(f"PRAGMA table_info({table})")}
+        for name, definition in columns.items():
+            if name not in existing:
+                db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {definition}")
+    for row in db.execute("SELECT id,asset,layout,state FROM posts WHERE asset_ids IS NULL").fetchall():
+        old = json.loads(row["layout"])
+        ids = [row["asset"]]
+        layout = read_layout(dict(lead=old["lead"], invite=old["invite"], mention=True,
+                                  text_price=True, title=old["overlay"], image_price=old["overlay"],
+                                  crops={str(ids[0]): old}), ids, False)
+        db.execute("UPDATE posts SET layout=?,asset_ids=? WHERE id=?",
+                   (encode(layout), encode(ids), row["id"]))
+
+
+def source_data(db, item, ids, music=None):
+    if not isinstance(ids, list) or not ids or any(type(i) is not int for i in ids) or len(ids) != len(set(ids)):
+        raise Problem("Chọn ít nhất một ảnh hoặc một video, mỗi tệp một lần.")
+    menu = dict(item=None, name="", price=None, unit="", active=True)
+    if item is not None:
+        row = db.execute("SELECT id AS item,name,price,unit,active FROM menu_items WHERE id=?", (item,)).fetchone()
+        if not row:
+            raise Problem("Không tìm thấy món.")
+        menu = dict(row)
+    selected = []
+    for key in ids + ([music] if music else []):
+        row = db.execute("SELECT * FROM assets WHERE id=?", (key,)).fetchone()
+        if not row:
+            raise Problem("Không tìm thấy tư liệu.")
+        selected.append(dict(row))
+    track = selected.pop() if music else None
+    if track and track["kind"] != "audio":
+        raise Problem("Chọn đúng tệp nhạc nền.")
+    video = selected[0]["kind"] == "video"
+    if (video and len(ids) != 1) or (not video and (music or any(a["kind"] != "photo" for a in selected))):
+        raise Problem("Mỗi bài dùng một video hoặc một nhóm ảnh.")
+    if item and any(a["item"] not in (item, None) for a in selected):
+        raise Problem("Chọn tư liệu đúng món hoặc bỏ liên kết món.")
+    settings = config(db)
+    return dict(**menu, media=selected, music=track, video=video, logo=settings["logo"],
+                rights=all(a["rights"] for a in selected) and (not track or bool(track["rights"])),
+                footer=footer(settings))
+
+
+def public_facts(facts, layout):
+    result = facts.copy()
+    if not uses_price(layout):
+        result["price"] = None
+        result["unit"] = ""
+    return result
+
+
+def matches(snapshot, facts, layout):
+    if "media" in snapshot:
+        return snapshot == public_facts(facts, layout)
+    # Original releases stored one asset directly in the snapshot.
+    asset = facts["media"][0]
+    original = dict(facts, asset=asset["id"], photo=asset["file"], source=asset["source"])
+    return not facts["footer"] and all(original.get(k) == v for k, v in snapshot.items())
+
+
+def post_row(db, key):
+    row = db.execute("SELECT * FROM posts WHERE id=?", (key,)).fetchone()
+    if not row:
+        raise Problem("Không tìm thấy bài.")
+    return row
+
+
+def check_revision(post, data):
+    if data.get("rev") != post["rev"]:
+        raise Problem(post["reason"] or "Bài đã đổi. Vui lòng xem lại bản mới.")
+
+
+def reset(db, key, reason):
+    db.execute("""UPDATE posts SET state=?,rev=rev+1,reason=?,jpeg=NULL,body=NULL,facts=NULL,outputs='[]'
+                  WHERE id=? AND state!=?""", (DRAFT, reason, key, POSTED))
+
+
+def invalidate(db, reason, *, item=None, asset=None, price_only=False):
+    for row in db.execute("SELECT id,item,asset_ids,layout FROM posts WHERE state!=?", (POSTED,)).fetchall():
+        layout = json.loads(row["layout"])
+        if item and row["item"] != item:
+            continue
+        if asset and asset not in json.loads(row["asset_ids"]) and layout["music"] != asset:
+            continue
+        if price_only and not uses_price(layout):
+            continue
+        reset(db, row["id"], reason)
+
+
+def save_menu(db, data):
+    name, unit = clean(data["name"], 80), clean(data["unit"], 24)
+    if any(c in name + unit for c in "\n\r\t"):
+        raise Problem("Tên món và đơn vị cần nằm trên một dòng.")
+    price = data.get("price")
+    if price is not None:
+        integer(price, 0, 999999999999)
+    values = (name, price, unit, int(bool(data["active"])))
+    if not data.get("id"):
+        return db.execute("INSERT INTO menu_items(name,price,unit,active) VALUES(?,?,?,?)", values).lastrowid
+    old = db.execute("SELECT name,price,unit,active,rev FROM menu_items WHERE id=?", (data["id"],)).fetchone()
+    if not old or old["rev"] != data.get("rev"):
+        raise Problem("Món đã được sửa ở cửa sổ khác. Đóng và tải lại thực đơn trước khi sửa.")
+    changed = {key for key, a, b in zip(old.keys(), old, values) if a != b}
+    if changed:
+        db.execute("UPDATE menu_items SET name=?,price=?,unit=?,active=?,rev=rev+1 WHERE id=?", (*values, data["id"]))
+        messages = {"name": "Tên món đã đổi.", "price": "Giá đã đổi.", "unit": "Đơn vị bán đã đổi.",
+                    "active": "Món đã bán lại." if values[3] else "Món đã ngừng bán."}
+        reason = " ".join(msg for key, msg in messages.items() if key in changed)
+        invalidate(db, reason, item=data["id"], price_only=changed <= {"price", "unit"})
+    return data["id"]
+
+
+def save_settings(db, data, root):
+    before = config(db)
+    values = {key: clean(data[key], 200, True) for key in ("address", "phone", "hours")}
+    if len(data["templates"]) != len(DEFAULTS["templates"]):
+        raise Problem("Cần đủ sáu mẫu.")
+    templates = [dict(name=t["name"], lead=clean(d["lead"], 800, True), invite=clean(d["invite"], 800, True))
+                 for t, d in zip(DEFAULTS["templates"], data["templates"])]
+    db.executemany("INSERT OR REPLACE INTO settings VALUES(?,?)",
+                   list(values.items()) + [("templates", encode(templates))])
+    if "image" in data:
+        logo = store_photo(root, base64.b64decode(data["image"], validate=True)) if data["image"] else None
+        db.execute("INSERT OR REPLACE INTO settings VALUES('logo',?)", (logo,))
+        invalidate(db, "Logo đã đổi.")
+    if footer(before) != footer(values):
+        invalidate(db, "Chân bài đã đổi.")
+    return True
+
+
+def save_post(db, item, ids, layout, key=None):
+    values = (item, ids[0], encode(ids), encode(layout))
+    if key is None:
+        return db.execute("INSERT INTO posts(item,asset,asset_ids,layout,state) VALUES(?,?,?,?,?)",
+                          (*values, DRAFT)).lastrowid
+    old = post_row(db, key)
+    prior = json.loads(old["layout"])
+    visual_keys = ("title", "image_price", "ratio", "crops", "start", "end", "subtitle", "music", "mute")
+    reusable = (old["item"] == item and json.loads(old["asset_ids"]) == ids and
+                all(layout[k] == prior[k] for k in visual_keys))
+    reason = "Nội dung hoặc tư liệu đã sửa. Hãy duyệt lại." if old["state"] == APPROVED else ""
+    reset(db, key, reason)
+    if reusable:
+        db.execute("UPDATE posts SET outputs=? WHERE id=?", (old["outputs"], key))
+    db.execute("UPDATE posts SET item=?,asset=?,asset_ids=?,layout=? WHERE id=?", (*values, key))
+    return key
+
+
 class Hub:
     def __init__(self, root):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
-        (self.root / "images").mkdir(exist_ok=True)
-        with self.connect() as db:
+        for name in ("images", "renders"):
+            (self.root / name).mkdir(exist_ok=True)
+        with closing(self.connect()) as db, db:
             db.executescript(SCHEMA)
-        db.close()
+            db.execute("BEGIN IMMEDIATE")
+            migrate(db)
 
     def connect(self):
         db = sqlite3.connect(self.root / "hub.sqlite3", timeout=20)
@@ -95,142 +206,198 @@ class Hub:
         db.execute("PRAGMA foreign_keys=ON")
         return db
 
-    def store_file(self, encoded):
-        try:
-            raw = base64.b64decode(encoded, validate=True)
-            with Image.open(io.BytesIO(raw)) as im:
-                ext = {"JPEG": "jpg", "PNG": "png", "WEBP": "webp"}[im.format]
-                if im.width * im.height > 32_000_000:
-                    raise Problem("Ảnh vượt quá 32 megapixel.")
-                im.load()
-        except Problem:
-            raise
-        except (ValueError, OSError, KeyError, Image.DecompressionBombError) as exc:
-            raise Problem("Hãy chọn ảnh JPEG, PNG hoặc WebP hợp lệ.") from exc
-        name = f"images/{uuid.uuid4().hex}.{ext}"
-        (self.root / name).write_bytes(raw)
-        return name
+    def browser_copy(self, data):
+        with closing(self.connect()) as db:
+            row = post_row(db, data["id"])
+            check_revision(row, data)
+            files = json.loads(row["outputs"])
+        if len(files) != 1 or not files[0].endswith(".mp4"):
+            raise Problem("Cần dựng video trước.")
+        source = self.root / files[0]
+        target = source.with_suffix(".webm")
+        if not target.exists():
+            temp = target.with_name(uuid.uuid4().hex + ".webm")
+            try:
+                browser_copy(source, temp)
+                with closing(self.connect()) as db, db:
+                    db.execute("BEGIN IMMEDIATE")
+                    check_revision(post_row(db, data["id"]), data)
+                    temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+        return "/renders/" + target.name
 
     def run(self, action, data):
-        db = self.connect()
-        try:
+        if action == "preview":
+            return self.preview(data)
+        if action == "browsercopy":
+            return self.browser_copy(data)
+        # Remove obsolete renders only after the SQLite transaction has committed.
+        with closing(self.connect()) as db, db:
             db.execute("BEGIN IMMEDIATE")
+            if action in {"menu", "rights", "logo", "settings", "edit"}:
+                previous = {r["id"]: r["outputs"] for r in db.execute(
+                    "SELECT id,outputs FROM posts WHERE state!=? AND outputs!='[]'", (POSTED,))}
+            else:
+                previous = {}
             result = self.dispatch(db, action, data)
-            db.commit()
-            return result
-        finally:
-            db.close()
-
-    def facts(self, db, item, asset):
-        row = db.execute("""SELECT m.id AS item,m.name,m.price,m.unit,m.active,a.id AS asset,
-                a.file AS photo,a.source,a.rights,(SELECT value FROM settings WHERE key='logo') AS logo
-                FROM menu_items m JOIN assets a ON a.item=m.id WHERE m.id=? AND a.id=?""", (item, asset)).fetchone()
-        if not row:
-            raise Problem("Hãy chọn ảnh thuộc món.")
-        return dict(row)
-
-    @staticmethod
-    def invalidate(db, where, args, reason):
-        db.execute(f"""UPDATE posts SET state=?,rev=rev+1,reason=?,jpeg=NULL,body=NULL,facts=NULL
-                    WHERE state!=? AND {where}""", (DRAFT, reason, POSTED, *args))
+            discarded = []
+            if previous:
+                for row in db.execute("SELECT id FROM posts WHERE outputs='[]'"):
+                    if row["id"] in previous:
+                        discarded.extend(json.loads(previous[row["id"]]))
+        for name in discarded:
+            path = self.root / name
+            try:
+                path.unlink(missing_ok=True)
+                if path.suffix == ".mp4":
+                    path.with_suffix(".webm").unlink(missing_ok=True)
+            except OSError:
+                pass  # A player may still have this file open on Windows.
+        return result
 
     def dispatch(self, db, action, d):
         if action == "library":
             return dict(items=[dict(r) for r in db.execute("SELECT * FROM menu_items ORDER BY id DESC")],
                         assets=[dict(r) for r in db.execute("SELECT * FROM assets ORDER BY id DESC")],
                         posts=[dict(r) for r in db.execute("""SELECT p.id,p.state,p.reason,
-                            COALESCE(json_extract(p.facts,'$.name'),m.name) AS name FROM posts p
-                            JOIN menu_items m ON p.item=m.id ORDER BY p.id DESC""")],
-                        logo=next((r[0] for r in db.execute("SELECT value FROM settings WHERE key='logo'")), None))
+                            COALESCE(json_extract(p.facts,'$.name'),m.name,'') AS name,
+                            json_extract(p.layout,'$.topic') AS topic, p.asset, a.kind,
+                            json_array_length(p.asset_ids) AS count
+                            FROM posts p LEFT JOIN menu_items m ON p.item=m.id
+                            JOIN assets a ON p.asset=a.id ORDER BY p.id DESC""")],
+                        settings=config(db), categories=CATEGORIES)
         if action == "menu":
-            name, unit = clean(d["name"], 80), clean(d["unit"], 24)
-            if any(c in name + unit for c in "\n\r\t"):
-                raise Problem("Tên món và đơn vị cần nằm trên một dòng.")
-            values = (name, integer(d["price"], 0, 999999999999), unit, int(bool(d["active"])))
-            if not d.get("id"):
-                return db.execute("INSERT INTO menu_items(name,price,unit,active) VALUES(?,?,?,?)", values).lastrowid
-            old = db.execute("SELECT name,price,unit,active FROM menu_items WHERE id=?", (d["id"],)).fetchone()
-            if not old:
-                raise Problem("Không tìm thấy món.")
-            reasons = [msg for a, b, msg in zip(old, values, ["Tên món đã đổi.", "Giá đã đổi. Nếu đã hẹn bài, hãy sửa hoặc hủy lịch trong Meta Business Suite.", "Đơn vị bán đã đổi.", "Trạng thái bán đã đổi." ]) if a != b]
-            if reasons:
-                if not values[3]:
-                    reasons.append("Món đã ngừng bán.")
-                db.execute("UPDATE menu_items SET name=?,price=?,unit=?,active=? WHERE id=?", (*values, d["id"]))
-                self.invalidate(db, "item=?", (d["id"],), " ".join(reasons))
-            return d["id"]
+            return save_menu(db, d)
+        if action == "settings":
+            return save_settings(db, d, self.root)
         if action == "asset":
             source = clean(d["source"], 200)
-            if not db.execute("SELECT 1 FROM menu_items WHERE id=?", (d["item"],)).fetchone():
-                raise Problem("Hãy tạo món trước.")
-            file = self.store_file(d["image"])
-            return db.execute("INSERT INTO assets(item,file,source,rights) VALUES(?,?,?,?)",
-                              (d["item"], file, source, int(bool(d["rights"])))).lastrowid
+            if d.get("item") and not db.execute("SELECT 1 FROM menu_items WHERE id=?", (d["item"],)).fetchone():
+                raise Problem("Không tìm thấy món.")
+            category = d.get("category", CATEGORIES[0])
+            if category not in CATEGORIES:
+                raise Problem("Nhóm tư liệu không hợp lệ.")
+            if "file" in d:
+                path = d["file"]
+            else:
+                path = store_photo(self.root, base64.b64decode(d["image"], validate=True))
+            return db.execute("""INSERT INTO assets(item,file,source,rights,category,kind,duration,has_audio)
+                                 VALUES(?,?,?,?,?,?,?,?)""",
+                              (d.get("item"), path, source, bool(d["rights"]), category,
+                               d.get("kind", "photo"), d.get("duration", 0), d.get("has_audio", False))).lastrowid
         if action == "rights":
-            changed = db.execute("UPDATE assets SET rights=? WHERE id=? AND rights!=?", (d["rights"], d["id"], d["rights"])).rowcount
+            changed = db.execute("UPDATE assets SET rights=? WHERE id=? AND rights!=?",
+                                 (d["rights"], d["id"], d["rights"])).rowcount
             if changed:
-                self.invalidate(db, "asset=?", (d["id"],), "Quyền sử dụng ảnh đã thay đổi." if d["rights"] else "Đã thu hồi quyền sử dụng ảnh.")
+                invalidate(db, "Quyền sử dụng tư liệu đã thay đổi.", asset=d["id"])
             return True
         if action == "logo":
-            path = self.store_file(d["image"])
+            path = store_photo(self.root, base64.b64decode(d["image"], validate=True)) if d["image"] else None
             db.execute("INSERT OR REPLACE INTO settings VALUES('logo',?)", (path,))
-            self.invalidate(db, "1=1", (), "Logo đã đổi.")
+            invalidate(db, "Logo đã đổi.")
             return True
         if action == "create":
-            facts = self.facts(db, d["item"], d["asset"])
-            self.eligible(facts)
-            return db.execute("INSERT INTO posts(item,asset,layout,state) VALUES(?,?,?,?)",
-                              (d["item"], d["asset"], json.dumps(DEFAULT), DRAFT)).lastrowid
-        post = db.execute("SELECT * FROM posts WHERE id=?", (d["id"],)).fetchone()
-        if not post:
-            raise Problem("Không tìm thấy bài.")
-        facts = self.facts(db, post["item"], post["asset"])
-        layout = json.loads(post["layout"])
+            item, ids = d.get("item"), d["ids"]
+            facts = source_data(db, item, ids)
+            if not facts["active"] or not facts["rights"]:
+                raise Problem("Chọn món còn bán và tư liệu đã xác nhận quyền dùng.")
+            topic = integer(d.get("topic", 0), 0, 5)
+            template = config(db)["templates"][topic]
+            layout = read_layout(dict(template, topic=topic, mention=bool(item) and topic != 1), ids, facts["video"])
+            return save_post(db, item, ids, layout)
+
+        post = post_row(db, d["id"])
+        ids, layout = json.loads(post["asset_ids"]), json.loads(post["layout"])
         if action == "view":
-            frozen = post["state"] != DRAFT
-            jpg = post["jpeg"] if frozen else render(self.root, facts, layout)
-            shown = json.loads(post["facts"]) if frozen else facts
-            return dict(id=post["id"], state=post["state"], rev=post["rev"], layout=layout, facts=shown,
-                        reason=post["reason"], body=post["body"] if frozen else caption(shown, layout),
-                        jpeg=base64.b64encode(jpg).decode())
+            if post["state"] != POSTED and any(not (self.root / f).is_file() for f in json.loads(post["outputs"])):
+                reset(db, post["id"], "Thiếu tệp đã dựng. Hãy kiểm tra lại bản xem trước.")
+                post = post_row(db, post["id"])
+            return self.view(post, ids, layout, db)
+        check_revision(post, d)
+        if action == "duplicate" and post["state"] == POSTED:
+            key = save_post(db, post["item"], ids, layout)
+            facts = source_data(db, post["item"], ids, layout["music"])
+            db.execute("UPDATE posts SET reason=? WHERE id=?", (issue(facts, layout), key))
+            return key
         if post["state"] == POSTED:
             raise Problem("Bản đã đăng được lưu cố định.")
-        if d["rev"] != post["rev"]:
-            raise Problem(post["reason"] or "Bài đã đổi. Vui lòng xem lại bản mới.")
         if action == "edit":
-            new = {k: str(d[k]).strip() for k in ("lead", "invite")}
-            if any(len(v) > 800 for v in new.values()):
-                raise Problem("Mỗi đoạn tối đa 800 ký tự.")
-            for k, lo, hi in [("x", 0, 100), ("y", 0, 100), ("zoom", 100, 300)]:
-                new[k] = integer(d[k], lo, hi)
-            new["overlay"] = bool(d["overlay"])
-            if new != layout:
-                self.invalidate(db, "id=?", (post["id"],), "Lời bài hoặc bố cục ảnh đã sửa. Hãy duyệt lại.")
-                db.execute("UPDATE posts SET layout=? WHERE id=?", (json.dumps(new), post["id"]))
+            item, new_ids = d["item"], d["ids"]
+            facts = source_data(db, item, new_ids, d["layout"].get("music"))
+            new = read_layout(d["layout"], new_ids, facts["video"])
+            if (item, new_ids, new) != (post["item"], ids, layout):
+                save_post(db, item, new_ids, new, post["id"])
             return True
-        self.eligible(facts)
+        facts = source_data(db, post["item"], ids, layout["music"])
+        problem = issue(facts, layout)
+        if problem:
+            raise Problem(problem)
+        files = json.loads(post["outputs"])
+        if not post["jpeg"] and (len(files) != len(ids) or not all((self.root / f).is_file() for f in files)):
+            raise Problem("Hãy tạo lại bản xem trước.")
         if action == "approve" and post["state"] == DRAFT:
-            jpg = render(self.root, facts, layout)
-            db.execute("UPDATE posts SET state=?,rev=rev+1,reason='',facts=?,body=?,jpeg=? WHERE id=?",
-                       (APPROVED, json.dumps(facts, ensure_ascii=False), caption(facts, layout), jpg, post["id"]))
+            db.execute("UPDATE posts SET state=?,rev=rev+1,reason='',facts=?,body=? WHERE id=?",
+                       (APPROVED, encode(public_facts(facts, layout)), caption(facts, layout), post["id"]))
             return True
-        # Both export actions and manual publication share this transaction and snapshot check.
-        if post["state"] != APPROVED or json.loads(post["facts"]) != facts:
+        if post["state"] != APPROVED or not matches(json.loads(post["facts"]), facts, layout):
             raise Problem(post["reason"] or "Hãy duyệt bản cập nhật trước khi xuất.")
         if action == "copy":
             return post["body"]
         if action == "download":
-            return base64.b64encode(post["jpeg"]).decode()
+            return dict(files=files, legacy=post["jpeg"])
         if action == "publish" and d.get("confirmed") is True:
             db.execute("UPDATE posts SET state=?,rev=rev+1 WHERE id=?", (POSTED, post["id"]))
             return True
         raise Problem("Thao tác không hợp lệ.")
 
-    @staticmethod
-    def eligible(facts):
-        if not facts["active"]:
-            raise Problem("Món đã ngừng bán.")
-        if not facts["rights"]:
-            raise Problem("Ảnh chưa có quyền sử dụng.")
-        if not facts["logo"]:
-            raise Problem("Hãy lưu logo quán trước khi tạo bài.")
+    def view(self, post, ids, layout, db):
+        frozen = post["state"] != DRAFT
+        facts = json.loads(post["facts"]) if frozen else source_data(db, post["item"], ids, layout["music"])
+        files = json.loads(post["outputs"])
+        urls = ["/" + path for path in files]
+        if post["jpeg"]:
+            urls = ["data:image/jpeg;base64," + base64.b64encode(post["jpeg"]).decode()]
+        return dict(id=post["id"], state=post["state"], rev=post["rev"], layout=layout,
+                    item=post["item"], ids=ids, name=facts["name"], video=facts.get("video", False),
+                    reason=post["reason"], problem="" if frozen else issue(facts, layout),
+                    body=post["body"] if frozen else caption(facts, layout), urls=urls)
+
+    def preview(self, data):
+        # Render outside the write transaction. A changed revision discards the entire render.
+        with closing(self.connect()) as db, db:
+            db.execute("BEGIN")
+            post = post_row(db, data["id"])
+            check_revision(post, data)
+            if post["state"] != DRAFT or json.loads(post["outputs"]):
+                raise Problem("Bản xem trước đã có. Mở lại bài để cập nhật.")
+            ids, layout = json.loads(post["asset_ids"]), json.loads(post["layout"])
+            facts = source_data(db, post["item"], ids, layout["music"])
+            if not facts["rights"] or not facts["active"] or (uses_price(layout) and facts["price"] is None):
+                raise Problem(issue(facts, layout))
+        if "{price}" in layout["subtitle"]:
+            layout["subtitle"] = layout["subtitle"].replace("{price}", money(facts))
+        layer = graphics(self.root, facts, layout)
+        paths = []
+        try:
+            for asset in facts["media"]:
+                extension = "mp4" if facts["video"] else "jpg"
+                path = f"renders/{uuid.uuid4().hex}.{extension}"
+                paths.append(path)
+                if facts["video"]:
+                    render_video(self.root, asset, facts["music"], layer, layout, self.root / path)
+                else:
+                    render_photo(self.root, asset["file"], layer, layout["crops"][str(asset["id"])], self.root / path)
+            with closing(self.connect()) as db, db:
+                db.execute("BEGIN IMMEDIATE")
+                current = post_row(db, post["id"])
+                check_revision(current, data)
+                if current["outputs"] != post["outputs"]:
+                    raise Problem("Bản xem trước đã đổi. Hãy mở lại bài.")
+                db.execute("UPDATE posts SET outputs=? WHERE id=?", (encode(paths), post["id"]))
+                result = self.view(post_row(db, post["id"]), ids, json.loads(post["layout"]), db)
+            return result
+        except Exception:
+            for path in paths:
+                (self.root / path).unlink(missing_ok=True)
+            raise
