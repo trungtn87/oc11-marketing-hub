@@ -42,3 +42,13 @@ summary { cursor:pointer; font-weight:600; }
   nav button { font-size:14px; }
   .preview { max-height:52vh; }
 }
+
+.profile-path { display:flex; align-items:center; justify-content:space-between; gap:12px; margin:-10px 0 20px; }
+.profile-path button { padding:5px 12px; font-size:14px; flex:none; }
+.samples { display:flex; gap:8px; overflow:auto; margin:12px 0; }
+.samples img { width:92px; height:92px; object-fit:contain; flex:none; }
+.notes dt { font-weight:600; margin-top:8px; }
+.notes dd { margin:0; white-space:pre-wrap; overflow-wrap:anywhere; }
+#preferences button.primary { margin-top:12px; }
+#preferences h2:not(:first-child) { margin-top:22px; }
+#filters button { font-size:15px; }

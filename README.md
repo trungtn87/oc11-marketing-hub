@@ -27,6 +27,17 @@ Dữ liệu gồm `hub.sqlite3`, thư mục `images` chứa tư liệu gốc, lo
 - **Kho tư liệu → Nhập tư liệu** — Chọn một hoặc nhiều tệp có cùng nguồn và quyền sử dụng. Chọn nhóm Món ăn, Không gian, Bếp, Khách tại quán hoặc Khác. Có thể gắn món. Ghi nguồn rồi xác nhận quyền dùng. Tệp chờ xác nhận chỉ hiện trong kho. Bấm **Thu hồi quyền** để chặn xuất các bài liên quan chưa đăng.
 - Ảnh hỗ trợ JPEG, PNG, WebP đến 21 MB và 32 megapixel. Video hỗ trợ MP4, MOV, WebM. Nhạc hỗ trợ MP3, WAV, M4A, AAC. Mỗi tệp video hoặc nhạc tối đa 1 GB. Với HEIC, xuất JPEG trước khi nhập.
 
+## Hồ sơ thương hiệu và ảnh mẫu
+
+1. Trong **Cài đặt → Hồ sơ quán**, nhập tên, logo, thông tin liên hệ. Mở **Khách hàng, dịch vụ và liên kết** để lưu đối tượng khách, cách phục vụ, điểm đặc trưng, dịch vụ có thật, Fanpage và Google Maps. Điền **Giọng văn**, **Nên viết**, **Cần tránh**, rồi bấm **Lưu cài đặt**.
+2. Trong **Thực đơn → Sửa món → Hồ sơ món ăn**, nhập nhóm món, nguyên liệu, hương vị, cách chế biến, đặc điểm nhận biết và ý tưởng chụp hoặc viết. Để trống thông tin chưa rõ. Có thể tạo hồ sơ mới ngay khi thêm món.
+3. Bấm **Thêm ảnh mẫu** cạnh món, chọn ảnh tĩnh, ghi nguồn và xác nhận quyền. Nên chọn 3–5 ảnh rõ món ở các góc khác nhau. Để tận dụng ảnh có sẵn, vào **Kho tư liệu → Phân loại**, gắn món và đánh dấu **Ảnh mẫu của món**. Bỏ dấu khi muốn dùng lại ảnh để đăng. Đổi phân loại sẽ đưa các bài đã duyệt dùng ảnh đó về nháp. Bài đã đăng vẫn giữ nguyên.
+4. Khi soạn, chọn món và ảnh đăng bài. Mở **Tham khảo khi viết bài** để đối chiếu đặc điểm món, ảnh mẫu và văn phong. Nội dung tham khảo chỉ hiện trong trình soạn. Ảnh mẫu được loại khỏi bộ chọn đăng bài. Bản này lưu hồ sơ cục bộ, việc nhận diện ảnh và viết bài bằng AI thuộc giai đoạn sau.
+5. Vào **Cài đặt → Mở thư mục** trên Windows để xem các tệp Markdown. **Đồng bộ lại** tạo lại tệp từ dữ liệu đã lưu. Chỉnh hồ sơ trong ứng dụng vì các tệp này được tạo lại mỗi khi lưu.
+6. **Tải hồ sơ ZIP** xuất bản di động gồm hồ sơ quán, logo, quy tắc, sáu mẫu viết, món còn bán và ảnh mẫu có quyền dùng. Hub loại trường giá nội bộ, ảnh đăng, clip, nhạc và lịch sử khỏi ZIP. Những gì nhập vào ô văn bản tự do được giữ nguyên. Sau khi thu hồi quyền, cần tải lại ZIP nếu muốn dùng bản mới.
+
+Thư mục mặc định là `%LOCALAPPDATA%\OC11MarketingHub\HoSo`. Nếu dùng `--data`, Hub tạo `HoSo` dưới thư mục đã chọn. Các nhóm từ `01_ThuongHieu` đến `08_XuatBan` lưu hồ sơ, danh sách món, không gian, hậu trường, khách, tài nguyên, mẫu viết và bài đã đăng. Mỗi món có mã ổn định như `02_MonAn/Mon-0001`. Mở `danh_sach.md` để tra cứu tên. Hub chép logo và ảnh mẫu có quyền vào hồ sơ. Các tệp Markdown liên kết tới ảnh thực tế, video và bản dựng để tiết kiệm dung lượng. Sao lưu cả thư mục dữ liệu khi chuyển máy.
+
 ## Soạn bài ảnh hoặc album
 
 1. Vào **Bài viết → Soạn bài** hoặc bấm gợi ý Thứ Ba, Thứ Năm, Thứ Bảy. Đây là lối tắt chọn chủ đề. Chọn một trong sáu mẫu gồm kích thích vị giác, gây tò mò, rủ rê bạn bè, thời tiết, hậu trường và không khí tại quán.

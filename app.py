@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import unquote
 
 from hub import Hub
+from profiles import FOLDER
 from media import Problem, poster, probe
 
 STATIC = Path(__file__).parent / "static"
@@ -147,6 +148,18 @@ def server(root, port=0):
                     payload = json.loads(self.rfile.read(length))
                     if not isinstance(payload, dict):
                         raise Problem("Dữ liệu không hợp lệ.")
+                    if action == "profiles":
+                        with tempfile.TemporaryFile() as tmp:
+                            hub.export_profiles(tmp)
+                            self.headers_for(200, tmp.tell(), "application/zip", "OC11-HoSo.zip")
+                            self.end_headers()
+                            tmp.seek(0)
+                            return shutil.copyfileobj(tmp, self.wfile)
+                    if action == "openfolder":
+                        if os.name != "nt":
+                            raise Problem("Mở đường dẫn hồ sơ trong trình quản lý tệp.")
+                        os.startfile(hub.root / FOLDER)
+                        return self.reply(200, b"true", "application/json")
                     if action == "asset":
                         for field in ("file", "duration", "kind", "has_audio"):
                             payload.pop(field, None)

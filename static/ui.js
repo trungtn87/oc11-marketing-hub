@@ -27,7 +27,7 @@ async function request(action, options) {
     const error=await response.json().catch(()=>({}));
     throw Error(error.error || "Không lưu được thay đổi.");
   }
-  return action==="download" ? response.blob() : response.json();
+  return ["download","profiles"].includes(action) ? response.blob() : response.json();
 }
 function api(action,data={}) {
   return request(action,{headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});
@@ -61,14 +61,37 @@ form.onsubmit=async event=>{
 };
 dialog.oncancel=event=>{if($("#cancel").disabled) event.preventDefault();};
 
+function profileFields(labels, data={}) {
+  return Object.entries(labels).map(([key,label])=>{
+    const name="profile_"+key;
+    if(["name","group","maps","page"].includes(key)) {
+      return field(name,label,data[key],'maxlength="200"');
+    }
+    return `<label>${esc(label)}<textarea name="${name}" rows="2" maxlength="1500">${esc(data[key])}</textarea></label>`;
+  }).join("");
+}
+function readProfile(form, labels) {
+  return Object.fromEntries(Object.keys(labels).map(key=>[key,form.get("profile_"+key)]));
+}
+function references(id) {
+  return lib.assets.filter(a=>a.item===id && a.reference && a.rights);
+}
+function examples(id) {
+  const refs=references(id);
+  if(!refs.length) return "";
+  return `<div class="samples">${refs.map(a=>thumbnail(a)).join("")}</div>`;
+}
 function menuForm(dish={}) {
   modal(dish.id?"Sửa món":"Thêm món",
     field("name","Tên món",dish.name,'maxlength="80" required')+
     field("price","Giá nội bộ (đồng, có thể bỏ trống)",dish.price,'type="number" min="0" max="999999999999" step="1"')+
     field("unit","Đơn vị bán",dish.unit??"phần",'maxlength="24" required')+
-    check("active","Còn bán",dish.active??true),"Lưu món",async f=>{
+    check("active","Còn bán",dish.active??true)+
+    `<details><summary>Hồ sơ món ăn</summary>${profileFields(lib.dish_fields,dish.profile)}
+    ${examples(dish.id)}<small>Lưu món rồi thêm ảnh mẫu trong Kho tư liệu.</small></details>`,
+    "Lưu món",async f=>{
       const price=f.get("price")==="" ? null : Number(f.get("price"));
-      await api("menu",{id:dish.id,rev:dish.rev,name:f.get("name"),price,unit:f.get("unit"),active:f.has("active")});
+      await api("menu",{id:dish.id,rev:dish.rev,profile:readProfile(f,lib.dish_fields),name:f.get("name"),price,unit:f.get("unit"),active:f.has("active")});
       await navigate("menu");
       if(dish.id && price!==dish.price) notice("Nếu đã hẹn bài có giá, hãy kiểm tra lịch trong Meta Business Suite.");
     });
@@ -77,9 +100,11 @@ function renderMenu() {
   main.innerHTML=heading("Thực đơn",btn("add","Thêm món",true))+`<section class="panel">${
     lib.items.map(i=>`<div class="row"><div><h3>${esc(i.name)}</h3>
     <p>${i.price==null?"Chưa nhập giá":i.price.toLocaleString("vi-VN")+"đ/"+esc(i.unit)} · ${i.active?"Còn bán":"Ngừng bán"}</p></div>
-    <button data-item="${i.id}">Sửa món</button></div>`).join("") || empty("Bạn có thể đăng ảnh quán ngay cả khi chưa nhập thực đơn.")
+    <div class="actions"><small>${i.profile.group?esc(i.profile.group)+" · ":""}${references(i.id).length} ảnh mẫu</small>
+    <button data-sample="${i.id}">Thêm ảnh mẫu</button><button data-item="${i.id}">Sửa món</button></div></div>`).join("") || empty("Bạn có thể đăng ảnh quán ngay cả khi chưa nhập thực đơn.")
   }</section>`;
   $("#add").onclick=()=>menuForm();
+  main.querySelectorAll("[data-sample]").forEach(b=>b.onclick=()=>importMedia(+b.dataset.sample));
   main.querySelectorAll("[data-item]").forEach(b=>b.onclick=()=>menuForm(item(+b.dataset.item)));
 }
 
@@ -103,15 +128,20 @@ function thumbnail(a) {
   if(a.kind==="audio") return '<div class="music">♫</div>';
   return `<img class="thumb" loading="lazy" alt="${esc(a.source)}" src="/${a.file}">`;
 }
-function importMedia() {
+function importMedia(dishId=null) {
   modal("Nhập tư liệu",`<label>Ảnh, video hoặc nhạc<input required type="file" multiple name="files"
     accept="${imageTypes},.mp4,.mov,.webm,.mp3,.wav,.m4a,.aac"></label>
     <label>Nhóm<select name="category">${lib.categories.map(c=>option(c,c)).join("")}</select></label>
-    <label>Món<select name="item">${dishOptions(null,false)}</select></label>`+
+    <label>Món<select name="item">${dishOptions(dishId,false)}</select></label>`+
+    check("reference","Ảnh mẫu của món · chỉ để tham chiếu",!!dishId)+
     field("source","Nguồn tư liệu","",'required maxlength="200" placeholder="Ví dụ: Quán tự chụp"')+
     check("rights","Tôi có quyền sử dụng các tệp này",false),"Lưu tư liệu",async f=>{
       const files=f.getAll("files");
-      const meta={item:+f.get("item")||null,source:f.get("source"),rights:f.has("rights"),category:f.get("category")};
+      const reference=f.has("reference");
+      if(reference && (!+f.get("item") || files.some(file=>!/\.(jpe?g|png|webp)$/i.test(file.name)))) {
+        throw Error("Để lưu ảnh mẫu, hãy chọn món và chỉ chọn ảnh JPEG, PNG hoặc WebP.");
+      }
+      const meta={item:+f.get("item")||null,reference,source:f.get("source"),rights:f.has("rights"),category:f.get("category")};
       for(const [i,file] of files.entries()) {
         $("#submit").textContent=`Đang nhập ${i+1}/${files.length}`;
         try {
@@ -127,23 +157,41 @@ function importMedia() {
           throw Error(`Đã lưu ${i} tệp. ${file.name} • ${err.message} Chọn lại từ tệp này.`);
         }
       }
+      assetFilter=reference?"sample":"all";
+      await navigate(dishId?"menu":"assets");
+    });
+}
+
+function classifyPhoto(a) {
+  modal("Phân loại ảnh",thumbnail(a)+
+    `<label>Món<select name="item">${dishOptions(a.item,false)}</select></label>`+
+    check("reference","Ảnh mẫu của món · chỉ để tham chiếu",a.reference)+
+    '<small>Đổi món hoặc mục đích sử dụng sẽ yêu cầu duyệt lại bài đang dùng ảnh.</small>',
+    "Lưu phân loại",async f=>{
+      await api("classify",{id:a.id,previous:[a.item,a.reference],item:+f.get("item")||null,reference:f.has("reference")});
       await navigate("assets");
     });
 }
+function matchesFilter(a) {
+  if(assetFilter==="all") return true;
+  return a.reference ? assetFilter==="sample" : a.kind===assetFilter;
+}
 function renderAssets() {
   main.innerHTML=heading("Kho tư liệu",btn("import","Nhập tư liệu",true))+
-    `<div class="actions" id="filters">${Object.entries({all:"Tất cả",...kinds}).map(([key,label])=>
+    `<div class="actions" id="filters">${Object.entries({all:"Tất cả",...kinds,photo:"Ảnh đăng bài",sample:"Ảnh mẫu"}).map(([key,label])=>
       `<button class="${key===assetFilter?'selected':''}" data-kind="${key}">${label}</button>`).join("")}</div>
-    <section class="grid">${lib.assets.filter(a=>assetFilter==="all"||a.kind===assetFilter).map(a=>
+    <section class="grid">${lib.assets.filter(matchesFilter).map(a=>
       `<article class="panel tile">
         ${a.kind==="audio"?`<audio controls preload="none" src="/${a.file}"></audio>`:
           a.kind==="video"?`<video class="thumb" controls poster="${poster(a)}" preload="metadata" src="/${a.file}"></video>`:thumbnail(a)}
         <h3>${esc(item(a.item)?.name||a.category)}</h3>
-        <small>${kinds[a.kind]} #${a.id} · ${esc(a.source)}</small>
+        <small>${a.reference?"Ảnh mẫu":kinds[a.kind]} #${a.id} · ${esc(a.source)}</small>
         <p>${a.rights?"Đã có quyền dùng":"Chờ xác nhận"}</p>
+        ${a.kind==="photo"?`<button data-classify="${a.id}">Phân loại</button>`:""}
         <button data-rights="${a.id}">${a.rights?"Thu hồi quyền":"Xác nhận quyền dùng"}</button>
       </article>`).join("")||empty("Nhập ảnh, video hoặc nhạc từ máy để bắt đầu.")}</section>`;
-  $("#import").onclick=importMedia;
+  $("#import").onclick=()=>importMedia();
+  main.querySelectorAll("[data-classify]").forEach(b=>b.onclick=()=>classifyPhoto(asset(+b.dataset.classify)));
   main.querySelectorAll("[data-kind]").forEach(b=>b.onclick=()=>{assetFilter=b.dataset.kind;renderAssets();});
   main.querySelectorAll("[data-rights]").forEach(b=>b.onclick=async()=>{
     const a=asset(+b.dataset.rights);
@@ -154,18 +202,45 @@ function renderAssets() {
 }
 function renderSettings() {
   const s=lib.settings;
-  main.innerHTML=heading("Cài đặt")+`<form id="preferences" class="cols">
-    <section class="panel"><h2>Thông tin quán</h2>
+  main.innerHTML=heading("Hồ sơ quán",`<div class="actions">${btn("openFolder","Mở thư mục")}
+    ${btn("exportProfiles","Tải hồ sơ ZIP")}</div>`)+
+    `<section class="profile-path"><small>${esc(lib.profile_path)}</small>
+    ${btn("sync","Đồng bộ lại")}</section>
+    <form id="preferences" class="cols">
+    <section class="panel"><h2>Thương hiệu</h2>
+    ${profileFields({name:lib.brand_fields.name},s.brand)}
     ${s.logo?`<img class="logo" src="/${s.logo}" alt="Logo quán">`+check("remove","Gỡ logo",false):""}
     <label>Logo góc trên (tùy chọn)<input type="file" name="logo" accept="${imageTypes}"></label>
     <h3>Chân bài</h3>
     ${field("address","Địa chỉ",s.address)}${field("hours","Giờ mở cửa",s.hours)}${field("phone","Điện thoại",s.phone)}
+    <details><summary>Khách hàng, dịch vụ và liên kết</summary>
+    ${profileFields(Object.fromEntries(Object.entries(lib.brand_fields).filter(([k])=>!["name","voice","prefer","avoid"].includes(k))),s.brand)}
+    </details>
     <button class="primary">Lưu cài đặt</button></section>
-    <section class="panel"><h2>Mẫu nội dung</h2>
+    <section class="panel"><h2>Phong cách viết</h2>
+    ${profileFields({voice:lib.brand_fields.voice,prefer:lib.brand_fields.prefer,avoid:lib.brand_fields.avoid},s.brand)}
+    <h2>Mẫu nội dung</h2>
     ${s.templates.map((t,i)=>`<details><summary>${esc(t.name)}</summary>
     <label>Lời dẫn<textarea name="lead${i}" maxlength="800">${esc(t.lead)}</textarea></label>
     <label>Lời mời<textarea name="invite${i}" maxlength="800">${esc(t.invite)}</textarea></label></details>`).join("")}
     </section></form>`;
+  $("#preferences").oninput=()=>{
+    $("#exportProfiles").disabled=true;
+    $("#exportProfiles").title="Lưu cài đặt trước khi tải hồ sơ";
+  };
+  $("#openFolder").onclick=()=>api("openfolder");
+  $("#sync").onclick=async()=>{
+    await api("sync");
+    $("#syncWarning")?.remove();
+    notice("Đã đồng bộ các hồ sơ đã lưu.");
+  };
+  $("#exportProfiles").onclick=async()=>{
+    const link=document.createElement("a");
+    link.href=URL.createObjectURL(await api("profiles"));
+    link.download="OC11-HoSo.zip";
+    link.click();
+    setTimeout(()=>URL.revokeObjectURL(link.href),60000);
+  };
   $("#preferences").onsubmit=async e=>{
     e.preventDefault();
     const f=new FormData(e.target);
@@ -173,7 +248,7 @@ function renderSettings() {
     const file=f.get("logo");
     const image=file.size?await photoData(file):null;
     const logoChange=image||f.has("remove")?{image}:{};
-    await api("settings",{templates,address:f.get("address"),hours:f.get("hours"),phone:f.get("phone"),...logoChange});
+    await api("settings",{revision:s.revision,brand:readProfile(f,lib.brand_fields),templates,address:f.get("address"),hours:f.get("hours"),phone:f.get("phone"),...logoChange});
     await navigate("settings");
     notice("Đã lưu cài đặt.");
   };
@@ -193,7 +268,7 @@ function renderPosts() {
   main.querySelectorAll("[data-post]").forEach(b=>b.onclick=()=>openPost(+b.dataset.post));
 }
 function chooseMedia(topic=0,editing=false) {
-  let ids=editing?current.ids.filter(id=>asset(id).rights):[];
+  let ids=editing?current.ids.filter(id=>asset(id).rights&&!asset(id).reference):[];
   modal(editing?"Đổi món và tư liệu":"Soạn bài Facebook",
     (editing?"":`<label>Chủ đề<select name="topic">${lib.settings.templates.map((t,i)=>option(i,t.name,i===topic)).join("")}</select></label>`)+
     `<label>Món<select name="item">${dishOptions(editing?current.item:null,true)}</select></label>
@@ -218,7 +293,7 @@ function chooseMedia(topic=0,editing=false) {
     });
   const select=form.elements.item;
   function draw(){
-    const available=lib.assets.filter(a=>a.kind!=="audio"&&a.rights&&(!select.value||!a.item||a.item===+select.value));
+    const available=lib.assets.filter(a=>a.kind!=="audio"&&!a.reference&&a.rights&&(!select.value||!a.item||a.item===+select.value));
     ids=ids.filter(id=>available.some(a=>a.id===id));
     $("#submit").disabled=!ids.length;
     $("#hint").textContent=available.length?"Chọn ảnh theo thứ tự đăng hoặc chọn một video.":"Hãy nhập tư liệu và xác nhận quyền dùng trong kho.";
@@ -246,6 +321,9 @@ async function navigate(tab) {
   current=null;
   document.querySelectorAll("nav button").forEach(b=>b.classList.toggle("active",b.dataset.tab===tab));
   ({posts:renderPosts,assets:renderAssets,menu:renderMenu,settings:renderSettings})[tab]();
+  if(lib.profile_error) {
+    main.insertAdjacentHTML("afterbegin",`<p class="reason" id="syncWarning">${esc(lib.profile_error)} Vào Cài đặt để đồng bộ lại.</p>`);
+  }
 }
 document.querySelectorAll("[data-tab]").forEach(b=>b.onclick=()=>navigate(b.dataset.tab));
 
@@ -264,10 +342,19 @@ async function openPost(id) {
   showPost();
 }
 
+function writingNotes(p) {
+  const {voice,prefer,avoid}=lib.settings.brand;
+  const entries={...item(p.item)?.profile,voice,prefer,avoid};
+  const labels={...lib.dish_fields,...lib.brand_fields};
+  const notes=Object.entries(entries).filter(([,text])=>text)
+    .map(([key,text])=>`<dt>${esc(labels[key])}</dt><dd>${esc(text)}</dd>`).join("");
+  const photos=examples(p.item);
+  return notes||photos ? `<details class="notes"><summary>Tham khảo khi viết bài</summary>${photos}<dl>${notes}</dl></details>` : "";
+}
 function editorFields(p) {
   const l=p.layout;
   const source=asset(p.ids[0]);
-  return `<label>Lời dẫn<textarea id="lead" rows="3" maxlength="800">${esc(l.lead)}</textarea></label>
+  return writingNotes(p)+`<label>Lời dẫn<textarea id="lead" rows="3" maxlength="800">${esc(l.lead)}</textarea></label>
     <label>Lời mời khách<textarea id="invite" rows="2" maxlength="800">${esc(l.invite)}</textarea></label>
     ${p.item?`<div class="options">${check("mention","Tên món trong bài",l.mention)}
       ${check("text_price","Giá trong bài",l.text_price)}</div>`:""}

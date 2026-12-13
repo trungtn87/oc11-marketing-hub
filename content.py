@@ -82,6 +82,9 @@ def caption(facts, layout):
 
 
 def issue(facts, layout):
+    if any(a.get("reference") for a in facts["media"]):
+        return "Ảnh mẫu chỉ dùng để tham chiếu. Hãy chọn lại ảnh đăng bài."
+
     if not facts["active"]:
         return "Món đã ngừng bán. Hãy chọn lại món và tư liệu."
     if not facts["rights"]:

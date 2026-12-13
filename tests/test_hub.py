@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 from PIL import Image, ImageChops, ImageDraw, ImageFont
@@ -200,6 +201,7 @@ class Workflow(unittest.TestCase):
         settings["templates"][2]["lead"]="Rủ bạn nào!"
         self.call("settings",**settings)
         self.assertEqual(self.view()["state"],APPROVED)
+        settings = self.call("library")["settings"]
         settings["phone"]="0123456789"
         self.call("settings",**settings)
         self.assertEqual(self.view()["state"],DRAFT)
@@ -208,6 +210,90 @@ class Workflow(unittest.TestCase):
         self.assertTrue(body.startswith("Rủ bạn nào!"))
         self.assertTrue(body.endswith("Liên hệ • 0123456789"))
         self.assertNotIn("Mở cửa",body)
+
+    def test_profile_storage_and_export(self):
+        self.approve()
+        settings = self.call("library")["settings"]
+        settings.update(brand={"name": "Ốc 11", "voice": "Thân mật", "avoid": "Hứa ưu đãi"})
+        self.call("settings", **settings)
+        with self.assertRaisesRegex(Problem, "Cài đặt vừa thay đổi"):
+            self.call("settings", **settings)
+        self.menu_edit(profile={"ingredients": "Ốc hương", "flavor": "Thơm bơ"})
+        self.assertEqual(self.view()["state"], APPROVED)
+        self.assertNotIn("Thơm bơ", self.act("copy"))
+        ref = self.call("asset", item=self.item, source="Chụp tại quán", rights=True,
+                        reference=True, image=encoded(self.original))
+        self.call("asset", item=self.item, source="Chưa được phép", rights=False,
+                  reference=True, image=encoded(self.original))
+        self.hub = Hub(self.root)
+        folder = self.root / "HoSo"
+        self.assertEqual((folder / f"02_MonAn/Mon-0001/anh_mau/{ref}.png").read_bytes(), self.original)
+        self.assertIn("Thân mật", (folder / "01_ThuongHieu/phong_cach_thuong_hieu.md").read_text(encoding="utf-8"))
+        self.assertIn("Thơm bơ", self.call("library")["items"][0]["profile"]["flavor"])
+        stream = io.BytesIO()
+        self.hub.export_profiles(stream)
+        with zipfile.ZipFile(stream) as archive:
+            self.assertIn("01_ThuongHieu/logo.png", archive.namelist())
+            self.assertEqual(len([n for n in archive.namelist() if "anh_mau/" in n]), 1)
+            self.assertFalse(any("anh_thuc_te" in n or "XuatBan" in n for n in archive.namelist()))
+            info = archive.read("02_MonAn/Mon-0001/thong_tin.md").decode()
+            self.assertIn("Thơm bơ", info)
+            self.assertNotIn("85000", info)
+            self.assertNotIn("Chưa được phép", info)
+        self.menu_edit(name="Ốc / xào: bơ tỏi", active=False)
+        self.assertEqual(len(list((folder / "02_MonAn").glob("Mon-*"))), 1)
+        stream = io.BytesIO()
+        self.hub.export_profiles(stream)
+        with zipfile.ZipFile(stream) as archive:
+            self.assertFalse(any("Mon-0001" in n for n in archive.namelist()))
+
+    def test_reference_only_and_revocation(self):
+        self.approve()
+        self.call("classify", id=self.photo, item=self.item, reference=True)
+        self.assertEqual(self.view()["state"], DRAFT)
+        self.assertIn("Ảnh mẫu", self.view()["problem"])
+        for action in ("approve", "preview", "download", "copy"):
+            with self.assertRaisesRegex(Problem, "Ảnh mẫu"):
+                self.act(action)
+        with self.assertRaisesRegex(Problem, "Ảnh mẫu"):
+            self.call("create", item=None, ids=[self.photo])
+        sample = self.root / "HoSo/02_MonAn/Mon-0001/anh_mau/1.png"
+        self.assertTrue(sample.exists())
+        self.call("rights", id=self.photo, rights=False)
+        self.assertFalse(sample.exists())
+        self.call("rights", id=self.photo, rights=True)
+        self.assertTrue(sample.exists())
+        self.call("classify", id=self.photo, item=self.item, reference=False)
+        self.assertFalse(sample.exists())
+        self.approve()
+        self.act("publish", confirmed=True)
+        history = self.view()
+        self.call("classify", id=self.photo, item=self.item, reference=True)
+        self.assertEqual(self.view(), history)
+        self.assertTrue((self.root / "HoSo/08_XuatBan/Bai-1.md").is_file())
+        self.assertIn("Ảnh mẫu",self.call("view", id=self.act("duplicate"))["problem"])
+
+    def test_bad_reference_and_settings_recovery(self):
+        with self.assertRaises(Problem):
+            self.call("asset", item=None, source="x", image=encoded(self.original), reference=True, rights=True)
+        with self.assertRaises(Problem):
+            self.call("classify", id=self.photo, item=None, reference=True)
+        with self.assertRaises(Problem):
+            self.call("asset", item=self.item, source="x", kind="video", reference=True, rights=True)
+        path = self.root / "HoSo/02_MonAn/Mon-0001/thong_tin.md"
+        path.unlink()
+        self.call("sync")
+        self.assertTrue(path.is_file())
+
+    def test_approval_before_role_migration(self):
+        before = self.approve()
+        with sqlite3.connect(self.root / "hub.sqlite3") as db:
+            db.execute("ALTER TABLE menu_items DROP COLUMN profile")
+            db.execute("ALTER TABLE assets DROP COLUMN reference")
+        self.hub = Hub(self.root)
+        self.assertEqual(self.view(), before)
+        self.assertEqual(self.act("copy"), before["body"])
+        self.assertEqual(self.call("library")["assets"][0]["reference"], 0)
 
     def test_upgrade(self):
         root=self.root / "previous"
